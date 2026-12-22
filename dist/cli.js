@@ -2756,7 +2756,46 @@ async function convertToCommonJs(source, loader, args, options) {
   });
   return result.code;
 }
-async function toCommonJsLoadResult(result, args, options) {
+var NODE_INTEROP_IMPORT = /__toESM\(require\(("(?:[^"\\]|\\.)*")\), 1\)/g;
+async function resolvesToConvertedEsModule(specifier, args, resolveDir, build) {
+  let resolved;
+  try {
+    resolved = await build.resolve(specifier, {
+      kind: "import-statement",
+      importer: args.path,
+      namespace: "file",
+      resolveDir
+    });
+  } catch {
+    return false;
+  }
+  if (resolved.errors.length > 0 || resolved.external)
+    return false;
+  if (resolved.namespace === MODULE_NAMESPACE)
+    return true;
+  if (resolved.namespace !== "file" || !SOURCE_FILE_PATTERN.test(resolved.path)) {
+    return false;
+  }
+  return fileNeedsConversion(resolved.path, loaderForPath(resolved.path) ?? "js");
+}
+async function useDefaultExportsOfConvertedImports(contents, args, resolveDir, build) {
+  if (!build)
+    return contents;
+  const literals = new Set(Array.from(contents.matchAll(NODE_INTEROP_IMPORT), (match) => match[1] ?? ""));
+  if (literals.size === 0)
+    return contents;
+  const converted = new Set;
+  await Promise.all(Array.from(literals, async (literal) => {
+    const specifier = JSON.parse(literal);
+    if (await resolvesToConvertedEsModule(specifier, args, resolveDir, build)) {
+      converted.add(literal);
+    }
+  }));
+  if (converted.size === 0)
+    return contents;
+  return contents.replace(NODE_INTEROP_IMPORT, (match, literal) => converted.has(literal) ? `__toESM(require(${literal}), 0)` : match);
+}
+async function toCommonJsLoadResult(result, args, options, build) {
   const withResolveDir = args.namespace === MODULE_NAMESPACE && result.resolveDir === undefined ? { ...result, resolveDir: dirname2(args.path) } : result;
   if (withResolveDir.contents === undefined) {
     return withResolveDir;
@@ -2773,7 +2812,7 @@ async function toCommonJsLoadResult(result, args, options) {
   if (options.rejectForcedEsModules && args.namespace === "file" && SOURCE_FILE_PATTERN.test(args.path) && isForcedEsModule(args.path, moduleScopeLookupFor(options))) {
     return { errors: [forcedEsModuleError(args.path)] };
   }
-  const contents = await convertToCommonJs(source, loader, args, options);
+  const contents = await useDefaultExportsOfConvertedImports(await convertToCommonJs(source, loader, args, options), args, withResolveDir.resolveDir ?? dirname2(args.path), build);
   recordConversion(options, args.path, contents, source, loader);
   return { ...withResolveDir, contents, loader: "js" };
 }
@@ -2921,7 +2960,7 @@ function wrapPluginsForModuleIsolation(plugins, options) {
             return (filterOptions, callback) => target.onLoad(filterOptions, async (namespacedArgs) => {
               const args = withSourcePath(namespacedArgs);
               const result = await callback(args);
-              return result ? toCommonJsLoadResult(result, args, options) : result;
+              return result ? toCommonJsLoadResult(result, args, options, target) : result;
             });
           }
           if (property === "onResolve") {
@@ -2961,7 +3000,7 @@ function createCommonJsFallbackPlugin(options, namespace = MODULE_NAMESPACE) {
           return;
         }
         const contents = await readFile(args.path, "utf8");
-        return toCommonJsLoadResult({ contents, loader, resolveDir: dirname2(args.path) }, args, options);
+        return toCommonJsLoadResult({ contents, loader, resolveDir: dirname2(args.path) }, args, options, build);
       });
     }
   };
@@ -6683,4 +6722,4 @@ main().catch((err) => {
   process.exit(1);
 });
 
-//# debugId=6578067B42A729AB64756E2164756E21
+//# debugId=BCE5EB750F392BFC64756E2164756E21
